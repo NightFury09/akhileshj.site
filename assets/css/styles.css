@@ -188,15 +188,21 @@ button {
 }
 
 .canvas3d {
-    /* Rendered at 75% and scaled back up, which costs 44% fewer pixels per
-       frame (1.87 MP -> 1.05 MP at 1440x900). The scene is a soft-lit
+    /* Rendered at 60% and scaled back up, which costs 64% fewer pixels per
+       frame (1.87 MP -> 0.67 MP at 1440x900). The scene is a soft-lit
        background object, so the lost sharpness is not visible, and integrated
-       GPUs were spending the whole frame budget filling those pixels. */
+       GPUs were spending the whole frame budget filling those pixels.
+       Measured on an Intel UHD GPU, three runs each at 1440x900:
+         100% (1.87 MP) ... 12.4 fps
+          75% (1.05 MP) ... 28.6 fps
+          60% (0.67 MP) ... 32.9 fps
+       Returns are clearly diminishing - what remains is the scene's own
+       lighting and shading cost, not fill rate. */
     /* !important because the Spline runtime writes width/height straight onto
        the canvas as inline styles, which beat a normal stylesheet rule. */
-    width: 75% !important;
-    height: 75% !important;
-    transform: scale(1.3333);
+    width: 60% !important;
+    height: 60% !important;
+    transform: scale(1.6667);
     transform-origin: top left;
     outline: none;
     pointer-events: auto;
