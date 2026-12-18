@@ -76,10 +76,29 @@
              *  - motion not suppressed by the OS
              * This also spares phones a ~1.3 MB download plus a WebGL context
              * for an effect they could never interact with. */
+            /* A browser that has just failed at WebGL should not be asked to do
+             * it again straight away. Chrome blocks a page from creating new
+             * contexts after it caused too many context losses ("Web page
+             * caused context loss and was blocked"), and every retry on reload
+             * prolongs that. After a GPU failure the 3D is switched off for two
+             * hours in this browser; `?scene=on` overrides it for testing. */
+            const OFF_KEY = 'hero3d-off-until';
+            const COOLDOWN_MS = 2 * 60 * 60 * 1000;
+            const startCooldown = () => {
+                try { localStorage.setItem(OFF_KEY, String(Date.now() + COOLDOWN_MS)); } catch (e) { /* storage blocked: nothing to remember with */ }
+            };
+            const coolingDown = (() => {
+                try {
+                    return !/[?&]scene=on\b/.test(location.search) &&
+                        Number(localStorage.getItem(OFF_KEY)) > Date.now();
+                } catch (e) { return false; }
+            })();
+
             const wanted =
                 window.matchMedia('(pointer: fine)').matches &&
                 window.matchMedia('(min-width: 769px)').matches &&
-                !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+                !window.matchMedia('(prefers-reduced-motion: reduce)').matches &&
+                !coolingDown;
 
             if (!wanted) {
                 if (splineBg) splineBg.hidden = true;
@@ -88,6 +107,38 @@
                     const { Application } = await import(SPLINE_RUNTIME);
                     const canvas = document.getElementById('canvas3d');
                     const spline = new Application(canvas);
+
+                    /* Stop rendering for good, free the GPU memory and hide the
+                     * scene. Used when carrying on would risk taking the whole
+                     * tab down with it. */
+                    const giveUp = (why) => {
+                        console.warn('3D hero switched off for a while:', why);
+                        startCooldown();
+                        try { spline.dispose(); } catch (e) { /* already gone */ }
+                        if (splineBg) splineBg.hidden = true;
+                    };
+
+                    /* One context loss is survivable - three.js restores itself -
+                     * but a second, or one that never comes back, means the GPU is
+                     * out of memory and the next step is Chrome blocking WebGL for
+                     * the whole site. Stop before that. */
+                    let losses = 0, restoreTimer = 0;
+                    canvas.addEventListener('webglcontextlost', () => {
+                        losses++;
+                        if (losses >= 2) return giveUp('WebGL context lost twice');
+                        restoreTimer = setTimeout(() => giveUp('WebGL context not restored'), 4000);
+                    });
+                    canvas.addEventListener('webglcontextrestored', () => clearTimeout(restoreTimer));
+
+                    /* Cap the pixel ratio at 1. The scene carries its own setting
+                     * (`pixelRatioDesktop`: 0 = device, 1 = 1x, 2 = 2x) and the
+                     * runtime resolves it through _getPixelRatio. On a laptop with
+                     * display scaling that is 1.25x-2x more pixels per axis, so up
+                     * to 4x the fill work, for a soft-lit background object that
+                     * is scaled up anyway. Overridden on the instance, before
+                     * load(), so the very first allocation already uses it. */
+                    if (typeof spline._getPixelRatio === 'function') spline._getPixelRatio = () => 1;
+
                     await spline.load(SCENE);
 
                     /* Render resolution is capped in CSS (.canvas3d is sized to
@@ -135,22 +186,136 @@
                         console.warn('Shadow tuning skipped; scene left unchanged.', e);
                     }
 
-                    /* The robot only exists in the hero. Without this it keeps
-                     * rendering at full rate while the visitor reads the rest
-                     * of the page, for nothing. */
+                    /* Render governor.
+                     *
+                     * The scene renders every frame whether or not anything is
+                     * changing - measured, it does the same number of frames idle
+                     * and moving. The robot only does one thing: turn its head to
+                     * follow the cursor. So it renders only while BOTH are true:
+                     *
+                     *   - the hero is on screen (nothing else shows the robot)
+                     *   - something is still moving: the cursor, or the robot
+                     *     catching up to it
+                     *
+                     * "Catching up" is measured, not guessed. The head closes on
+                     * its target exponentially (time constant ~1.3 s): within 1
+                     * degree after 2.7-3.5 s, within 0.3 degrees after 3.7-4.8 s.
+                     * A fixed timer of 2 s froze it ~13 degrees short of where it
+                     * was heading. So once the cursor stops, the pose of every
+                     * object is sampled every 200 ms and rendering stops only after
+                     * two consecutive samples show no change. MAX_SETTLE_MS is a
+                     * ceiling, so it always stops even if something never settles.
+                     * The canvas keeps showing the last frame; at rest the GPU does
+                     * no work for this page at all.
+                     *
+                     * play(), not start(): start() re-deserializes the scene and
+                     * throws "Unexpected end of MessagePack data" on a second
+                     * call. play() resumes cleanly. */
+                    const GRACE_MS = 250, POLL_MS = 200, MAX_SETTLE_MS = 8000;
+                    const ROT_EPS = 0.0003, POS_EPS = 0.01;   // radians, scene units per poll
                     const hero = document.getElementById('hero');
+                    const objects = (spline.getAllObjects && spline.getAllObjects()) || [];
+                    const readPose = () => {
+                        const rot = [], pos = [];
+                        for (const o of objects) {
+                            const r = o.rotation, q = o.position;
+                            rot.push(r ? r.x : 0, r ? r.y : 0, r ? r.z : 0);
+                            pos.push(q ? q.x : 0, q ? q.y : 0, q ? q.z : 0);
+                        }
+                        return { rot, pos };
+                    };
+                    const maxDelta = (a, b) => {
+                        let m = 0;
+                        for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i] - b[i]));
+                        return m;
+                    };
+
+                    let heroVisible = true, moving = true, running = true;
+                    let settleTimer = 0, settleFrom = 0, lastPose = null, calmPolls = 0;
+
+                    const sync = () => {
+                        const want = heroVisible && moving;
+                        if (want === running) return;
+                        running = want;
+                        want ? spline.play() : spline.stop();
+                    };
+                    const settlePoll = () => {
+                        if (running) {
+                            const pose = readPose();
+                            if (lastPose && lastPose.rot.length === pose.rot.length) {
+                                const calm = maxDelta(lastPose.rot, pose.rot) < ROT_EPS &&
+                                             maxDelta(lastPose.pos, pose.pos) < POS_EPS;
+                                calmPolls = calm ? calmPolls + 1 : 0;
+                            }
+                            lastPose = pose;
+                        } else {
+                            // Stopped because the hero is off screen: nothing is
+                            // changing, which would wrongly look like "settled".
+                            lastPose = null; calmPolls = 0;
+                        }
+                        const calmEnough = calmPolls >= 2 || objects.length === 0 && performance.now() - settleFrom > 6000;
+                        if (calmEnough || performance.now() - settleFrom > MAX_SETTLE_MS) {
+                            moving = false;
+                            sync();
+                            return;
+                        }
+                        settleTimer = setTimeout(settlePoll, POLL_MS);
+                    };
+                    const onPointer = () => {
+                        moving = true; calmPolls = 0; lastPose = null;
+                        clearTimeout(settleTimer);
+                        settleFrom = performance.now();
+                        settleTimer = setTimeout(settlePoll, GRACE_MS);   // debounced: waits for the cursor to stop
+                        sync();
+                    };
+                    document.addEventListener('pointermove', onPointer, { passive: true });
+                    onPointer();   // start active, so the scene gets its first frames
+
                     if (hero && 'IntersectionObserver' in window) {
-                        let running = true;
                         new IntersectionObserver((entries) => {
-                            const visible = entries[0].isIntersecting;
-                            if (visible === running) return;
-                            running = visible;
-                            /* play(), not start(): start() re-deserializes the
-                             * scene and throws "Unexpected end of MessagePack
-                             * data" on a second call. play() resumes cleanly. */
-                            visible ? spline.play() : spline.stop();
+                            heroVisible = entries[0].isIntersecting;
+                            sync();
                         }, { threshold: 0 }).observe(hero);
                     }
+
+                    /* Frame-rate valve. If the page is genuinely struggling - under
+                     * about 11 fps for two 3-second windows in a row - the scene is
+                     * not worth the risk of a crash, so give up rather than limp.
+                     * Deliberately blunt: ordinary slowness (25-30 fps on integrated
+                     * graphics) is nowhere near it.
+                     *   - only frames while the scene is running count
+                     *   - frames of 900 ms or more are ignored: that is a tab Chrome
+                     *     has throttled to 1 Hz (hidden or covered), not an
+                     *     overloaded GPU, and must not cost anyone their robot
+                     *   - the first 4 s are ignored: shader compilation and the
+                     *     first allocations are always slow */
+                    const WINDOW_MS = 3000, DIRE_AVG_MS = 90, STRIKES = 2, WARMUP_MS = 4000;
+                    const loadedAt = performance.now();
+                    let lastT = 0, windowStart = 0, samples = 0, sum = 0, strikes = 0;
+                    const watch = (t) => {
+                        if (!running || document.hidden) {
+                            // Strikes must be CONSECUTIVE windows of one run. Without
+                            // resetting them here, a bad window before a pause would
+                            // combine with one hours later.
+                            lastT = 0; windowStart = 0; samples = 0; sum = 0; strikes = 0;
+                        } else {
+                            if (lastT) {
+                                const dt = t - lastT;
+                                if (dt < 900) { samples++; sum += dt; }
+                            }
+                            lastT = t;
+                            if (!windowStart) windowStart = t;
+                            if (t - windowStart >= WINDOW_MS) {
+                                if (t - loadedAt > WARMUP_MS && samples >= 6) {
+                                    strikes = (sum / samples > DIRE_AVG_MS) ? strikes + 1 : 0;
+                                    if (strikes >= STRIKES) return giveUp('sustained under ~11 fps');
+                                }
+                                windowStart = t; samples = 0; sum = 0;
+                            }
+                        }
+                        requestAnimationFrame(watch);
+                    };
+                    requestAnimationFrame(watch);
                 } catch (err) {
                     /* Degrade to the plain dark background rather than leaving
                      * a dead canvas and a half-initialised render loop. */
@@ -158,6 +323,7 @@
                     // inside it and exists to light the robot, so on its own it is
                     // just an unexplained red halo chasing the cursor.
                     console.error('Spline scene failed to load; continuing without it.', err);
+                    if (/context/i.test(String((err && err.message) || err))) startCooldown();
                     if (splineBg) splineBg.hidden = true;
                 }
             }
