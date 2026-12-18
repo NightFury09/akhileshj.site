@@ -153,18 +153,33 @@ button {
 }
 
 .spline-transform {
-    width: 120vw;
-    height: 120vh;
+    /* This box is laid out at 60% of the size it is SHOWN at (72vw x 72vh, shown
+       as 120vw x 120vh) and scaled up. The Spline runtime sizes its canvas from
+       the box it finds, so the canvas is the right size from the very first
+       allocation.
+
+       It used to be the other way round: the container was 120vw x 120vh and
+       the canvas was shrunk to 60% by a CSS rule. The runtime allocated the full
+       2.2 MP canvas first - with the 2048 shadow map, the heaviest frame of the
+       whole page, on a GPU that shares memory with everything else - and only
+       corrected it ~1.2 s later when its resize observer noticed. That is the
+       moment most likely to push a starved machine over the edge, and the visible
+       resolution "pop" a second after load. */
+    width: 72vw;
+    height: 72vh;
     position: absolute;
     top: -10vh;
     left: -10vw;
+    transform: scale(1.66667);
+    transform-origin: top left;
     pointer-events: none;
 }
 
 .bg-glow {
     position: absolute;
-    width: 700px;
-    height: 700px;
+    /* 420px, shown as 700px: the parent is scaled up by 1.6667. */
+    width: 420px;
+    height: 420px;
     background: radial-gradient(circle, rgba(220, 38, 38, 0.3) 0%, rgba(220, 38, 38, 0.08) 40%, transparent 70%);
     border-radius: 50%;
     top: 0;
@@ -188,22 +203,17 @@ button {
 }
 
 .canvas3d {
-    /* Rendered at 60% and scaled back up, which costs 64% fewer pixels per
-       frame (1.87 MP -> 0.67 MP at 1440x900). The scene is a soft-lit
-       background object, so the lost sharpness is not visible, and integrated
-       GPUs were spending the whole frame budget filling those pixels.
+    /* The render-resolution cap now lives on .spline-transform (see above):
+       60% of the displayed size costs 64% fewer pixels per frame (1.87 MP ->
+       0.67 MP at 1440x900) and the scene is a soft-lit background object, so
+       the softness is not visible.
        Measured on an Intel UHD GPU, three runs each at 1440x900:
          100% (1.87 MP) ... 12.4 fps
           75% (1.05 MP) ... 28.6 fps
           60% (0.67 MP) ... 32.9 fps
-       Returns are clearly diminishing - what remains is the scene's own
-       lighting and shading cost, not fill rate. */
-    /* !important because the Spline runtime writes width/height straight onto
-       the canvas as inline styles, which beat a normal stylesheet rule. */
-    width: 60% !important;
-    height: 60% !important;
-    transform: scale(1.6667);
-    transform-origin: top left;
+       (and the shadow map, not fill rate, was the real cost - see index.html). */
+    width: 100%;
+    height: 100%;
     outline: none;
     pointer-events: auto;
 }

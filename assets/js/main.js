@@ -135,7 +135,11 @@ function initCursorGlow() {
         // `translate` composites without triggering layout. It is a separate
         // property from `transform`, so the glowPulse keyframes (which animate
         // `scale`) no longer clobber it - the reason this used left/top before.
-        glow.style.translate = Math.round(glowX) + 'px ' + Math.round(glowY) + 'px';
+        // calc(... - 50%) because an inline `translate` REPLACES the stylesheet's
+        // `translate: -50% -50%`, which is what centres the halo on the pointer.
+        // Without it the halo hung down and to the right by half its own size.
+        glow.style.translate =
+            'calc(' + Math.round(glowX) + 'px - 50%) calc(' + Math.round(glowY) + 'px - 50%)';
     });
 }
 
@@ -192,10 +196,16 @@ function initBackgroundGlow() {
         // tenth of the viewport up and to the left of the cursor, which read
         // as a second glow trailing the real one. Subtracting the container's
         // own offset puts it back under the pointer.
+        // The host is laid out small and scaled up by CSS, so its bounding box is
+        // the SCALED size while `translate` works in its own unscaled space:
+        // divide the offset by the scale to land under the pointer.
         const origin = host.getBoundingClientRect();
+        const k = origin.width / (host.offsetWidth || origin.width);
+        // Same centering rule as the cursor glow: fold the -50% in, because an
+        // inline `translate` replaces the stylesheet's.
         bgGlow.style.translate =
-            Math.round(currentX - origin.left) + 'px ' +
-            Math.round(currentY - origin.top) + 'px';
+            'calc(' + Math.round((currentX - origin.left) / k) + 'px - 50%) ' +
+            'calc(' + Math.round((currentY - origin.top) / k) + 'px - 50%)';
     });
 }
 
