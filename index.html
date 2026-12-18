@@ -91,9 +91,49 @@
                     await spline.load(SCENE);
 
                     /* Render resolution is capped in CSS (.canvas3d is sized to
-                     * 75% and scaled back up), not here: Application.setSize()
+                     * 60% and scaled back up), not here: Application.setSize()
                      * does not honour what it is given - asking for 400x300
                      * produced 1430x900. */
+
+                    /* The scene's one point light casts shadows into a
+                     * 2048x2048 CUBE map: six renders of the scene per frame,
+                     * with all 80 meshes casting. Measured on an Intel UHD GPU,
+                     * shadow size moved frame time like this (same canvas):
+                     *
+                     *     2048 (as authored) ... 30-35 ms   28-33 fps
+                     *     1024 ............... 23.6 ms     42 fps
+                     *      512 ............... 20.1 ms     50 fps
+                     *      256 ............... 19.4 ms     52 fps
+                     *     shadows off ........ 17.4 ms     58 fps
+                     *
+                     * 512 takes nearly all of the win; 256 buys nothing more.
+                     * Side by side with the original, a x10 difference map shows
+                     * only sub-pixel edge shimmer - no shadow moves or vanishes.
+                     *
+                     * The blur radius is counted in shadow-map texels, so it is
+                     * scaled down with the map; left alone, the penumbra would
+                     * grow fourfold.
+                     *
+                     * This reaches into the runtime's private `_scene`, which is
+                     * only reasonable because SPLINE_RUNTIME is pinned above. It
+                     * has its own try/catch so a failure here leaves the scene
+                     * at its authored shadow quality, instead of tripping the
+                     * handler below that hides the whole scene. */
+                    try {
+                        const SHADOW_MAP_SIZE = 512;
+                        spline._scene.traverse((o) => {
+                            if (!o.isLight || !o.castShadow || !o.shadow) return;
+                            const from = o.shadow.mapSize.x;
+                            if (from <= SHADOW_MAP_SIZE) return;
+                            o.shadow.mapSize.set(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+                            o.shadow.radius *= SHADOW_MAP_SIZE / from;
+                            for (const k of ['map', 'mapPass']) {
+                                if (o.shadow[k]) { o.shadow[k].dispose(); o.shadow[k] = null; }
+                            }
+                        });
+                    } catch (e) {
+                        console.warn('Shadow tuning skipped; scene left unchanged.', e);
+                    }
 
                     /* The robot only exists in the hero. Without this it keeps
                      * rendering at full rate while the visitor reads the rest
