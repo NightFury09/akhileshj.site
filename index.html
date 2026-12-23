@@ -213,6 +213,24 @@
                      * call. play() resumes cleanly. */
                     const GRACE_MS = 250, POLL_MS = 200, MAX_SETTLE_MS = 8000;
                     const ROT_EPS = 0.0003, POS_EPS = 0.01;   // radians, scene units per poll
+
+                    /* NEVER pause before the scene has actually drawn something.
+                     *
+                     * A freshly loaded scene has to compile its shaders and render
+                     * its first frame, which takes well over a second on an
+                     * integrated GPU. Until then nothing in the scene CAN change,
+                     * so the settle detector below saw "calm" and paused it - in
+                     * the real Chrome that was 0.7 s after load, before the first
+                     * frame existed, leaving a blank canvas and an invisible robot
+                     * until the cursor moved. It never showed on a faster machine,
+                     * where the first frame always landed in time.
+                     *
+                     * So a pause is allowed only after MIN_FRAMES page frames have
+                     * gone by while running. Our own rAF ticks are a fair proxy:
+                     * the main thread is blocked while the runtime compiles, so no
+                     * ticks are delivered until frames are really being produced. */
+                    const MIN_FRAMES = 30;
+                    let framesRunning = 0;
                     const hero = document.getElementById('hero');
                     const objects = (spline.getAllObjects && spline.getAllObjects()) || [];
                     const readPose = () => {
@@ -254,7 +272,8 @@
                             lastPose = null; calmPolls = 0;
                         }
                         const calmEnough = calmPolls >= 2 || objects.length === 0 && performance.now() - settleFrom > 6000;
-                        if (calmEnough || performance.now() - settleFrom > MAX_SETTLE_MS) {
+                        const mayPause = framesRunning >= MIN_FRAMES || !running;
+                        if (mayPause && (calmEnough || performance.now() - settleFrom > MAX_SETTLE_MS)) {
                             moving = false;
                             sync();
                             return;
@@ -269,6 +288,14 @@
                         sync();
                     };
                     document.addEventListener('pointermove', onPointer, { passive: true });
+
+                    /* Anything that can leave a paused canvas empty must wake the
+                     * scene so it redraws: a window resize makes the runtime
+                     * re-allocate the canvas (which clears it), and a tab that was
+                     * hidden may have had its canvas memory reclaimed. */
+                    window.addEventListener('resize', onPointer, { passive: true });
+                    document.addEventListener('visibilitychange', () => { if (!document.hidden) onPointer(); });
+
                     onPointer();   // start active, so the scene gets its first frames
 
                     if (hero && 'IntersectionObserver' in window) {
@@ -298,7 +325,9 @@
                             // resetting them here, a bad window before a pause would
                             // combine with one hours later.
                             lastT = 0; windowStart = 0; samples = 0; sum = 0; strikes = 0;
+                            framesRunning = 0;
                         } else {
+                            framesRunning++;
                             if (lastT) {
                                 const dt = t - lastT;
                                 if (dt < 900) { samples++; sum += dt; }
