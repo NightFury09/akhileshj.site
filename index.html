@@ -103,6 +103,9 @@
             if (!wanted) {
                 if (splineBg) splineBg.hidden = true;
             } else {
+                let earlyMove = null;
+                const rememberMove = (e) => { if (e.isTrusted) earlyMove = e; };
+                document.addEventListener('pointermove', rememberMove, { passive: true });
                 try {
                     const { Application } = await import(SPLINE_RUNTIME);
                     const canvas = document.getElementById('canvas3d');
@@ -188,103 +191,36 @@
 
                     /* Render governor.
                      *
-                     * The scene renders every frame whether or not anything is
-                     * changing - measured, it does the same number of frames idle
-                     * and moving. The robot only does one thing: turn its head to
-                     * follow the cursor. So it renders only while BOTH are true:
+                     * The robot is never still: apart from following the cursor it
+                     * has its own idle animation (arms and hands sway, eyes blink).
+                     * An earlier version paused as soon as the HEAD had settled,
+                     * which froze all of that mid-motion about 7 s after load and
+                     * looked like the page had hung. So it now renders while:
                      *
-                     *   - the hero is on screen (nothing else shows the robot)
-                     *   - something is still moving: the cursor, or the robot
-                     *     catching up to it
+                     *   - the hero is on screen (nothing else shows the robot), and
+                     *   - the pointer was used in the last IDLE_MS, so a tab left
+                     *     open and forgotten stops costing GPU time
                      *
-                     * "Catching up" is measured, not guessed. The head closes on
-                     * its target exponentially (time constant ~1.3 s): within 1
-                     * degree after 2.7-3.5 s, within 0.3 degrees after 3.7-4.8 s.
-                     * A fixed timer of 2 s froze it ~13 degrees short of where it
-                     * was heading. So once the cursor stops, the pose of every
-                     * object is sampled every 200 ms and rendering stops only after
-                     * two consecutive samples show no change. MAX_SETTLE_MS is a
-                     * ceiling, so it always stops even if something never settles.
-                     * The canvas keeps showing the last frame; at rest the GPU does
-                     * no work for this page at all.
+                     * A hidden tab needs no handling: browsers stop its frames.
                      *
                      * play(), not start(): start() re-deserializes the scene and
                      * throws "Unexpected end of MessagePack data" on a second
                      * call. play() resumes cleanly. */
-                    const GRACE_MS = 250, POLL_MS = 200, MAX_SETTLE_MS = 8000;
-                    const ROT_EPS = 0.0003, POS_EPS = 0.01;   // radians, scene units per poll
-
-                    /* NEVER pause before the scene has actually drawn something.
-                     *
-                     * A freshly loaded scene has to compile its shaders and render
-                     * its first frame, which takes well over a second on an
-                     * integrated GPU. Until then nothing in the scene CAN change,
-                     * so the settle detector below saw "calm" and paused it - in
-                     * the real Chrome that was 0.7 s after load, before the first
-                     * frame existed, leaving a blank canvas and an invisible robot
-                     * until the cursor moved. It never showed on a faster machine,
-                     * where the first frame always landed in time.
-                     *
-                     * So a pause is allowed only after MIN_FRAMES page frames have
-                     * gone by while running. Our own rAF ticks are a fair proxy:
-                     * the main thread is blocked while the runtime compiles, so no
-                     * ticks are delivered until frames are really being produced. */
-                    const MIN_FRAMES = 30;
-                    let framesRunning = 0;
+                    const IDLE_MS = 60000;
                     const hero = document.getElementById('hero');
-                    const objects = (spline.getAllObjects && spline.getAllObjects()) || [];
-                    const readPose = () => {
-                        const rot = [], pos = [];
-                        for (const o of objects) {
-                            const r = o.rotation, q = o.position;
-                            rot.push(r ? r.x : 0, r ? r.y : 0, r ? r.z : 0);
-                            pos.push(q ? q.x : 0, q ? q.y : 0, q ? q.z : 0);
-                        }
-                        return { rot, pos };
-                    };
-                    const maxDelta = (a, b) => {
-                        let m = 0;
-                        for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i] - b[i]));
-                        return m;
-                    };
-
-                    let heroVisible = true, moving = true, running = true;
-                    let settleTimer = 0, settleFrom = 0, lastPose = null, calmPolls = 0;
+                    let heroVisible = true, active = true, running = true;
+                    let idleTimer = 0;
 
                     const sync = () => {
-                        const want = heroVisible && moving;
+                        const want = heroVisible && active;
                         if (want === running) return;
                         running = want;
                         want ? spline.play() : spline.stop();
                     };
-                    const settlePoll = () => {
-                        if (running) {
-                            const pose = readPose();
-                            if (lastPose && lastPose.rot.length === pose.rot.length) {
-                                const calm = maxDelta(lastPose.rot, pose.rot) < ROT_EPS &&
-                                             maxDelta(lastPose.pos, pose.pos) < POS_EPS;
-                                calmPolls = calm ? calmPolls + 1 : 0;
-                            }
-                            lastPose = pose;
-                        } else {
-                            // Stopped because the hero is off screen: nothing is
-                            // changing, which would wrongly look like "settled".
-                            lastPose = null; calmPolls = 0;
-                        }
-                        const calmEnough = calmPolls >= 2 || objects.length === 0 && performance.now() - settleFrom > 6000;
-                        const mayPause = framesRunning >= MIN_FRAMES || !running;
-                        if (mayPause && (calmEnough || performance.now() - settleFrom > MAX_SETTLE_MS)) {
-                            moving = false;
-                            sync();
-                            return;
-                        }
-                        settleTimer = setTimeout(settlePoll, POLL_MS);
-                    };
                     const onPointer = () => {
-                        moving = true; calmPolls = 0; lastPose = null;
-                        clearTimeout(settleTimer);
-                        settleFrom = performance.now();
-                        settleTimer = setTimeout(settlePoll, GRACE_MS);   // debounced: waits for the cursor to stop
+                        active = true;
+                        clearTimeout(idleTimer);
+                        idleTimer = setTimeout(() => { active = false; sync(); }, IDLE_MS);
                         sync();
                     };
                     /* Capture phase, so play() runs BEFORE main.js forwards this same
@@ -299,7 +235,20 @@
                     window.addEventListener('resize', onPointer, { passive: true });
                     document.addEventListener('visibilitychange', () => { if (!document.hidden) onPointer(); });
 
-                    onPointer();   // start active, so the scene gets its first frames
+                    onPointer();   // start the idle clock
+
+                    /* Moves made while the scene was still loading reached a canvas
+                     * with nothing listening. Replay the latest one, so the robot
+                     * looks at the cursor straight away instead of ignoring it until
+                     * the next move. */
+                    document.removeEventListener('pointermove', rememberMove);
+                    if (earlyMove) {
+                        canvas.dispatchEvent(new PointerEvent('pointermove', {
+                            clientX: earlyMove.clientX, clientY: earlyMove.clientY,
+                            pointerId: 1, pointerType: 'mouse', isPrimary: true,
+                            bubbles: true, cancelable: true, view: window
+                        }));
+                    }
 
                     if (hero && 'IntersectionObserver' in window) {
                         new IntersectionObserver((entries) => {
@@ -328,9 +277,7 @@
                             // resetting them here, a bad window before a pause would
                             // combine with one hours later.
                             lastT = 0; windowStart = 0; samples = 0; sum = 0; strikes = 0;
-                            framesRunning = 0;
                         } else {
-                            framesRunning++;
                             if (lastT) {
                                 const dt = t - lastT;
                                 if (dt < 900) { samples++; sum += dt; }
