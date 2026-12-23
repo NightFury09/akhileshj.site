@@ -113,10 +113,13 @@
 
                     /* Stop rendering for good, free the GPU memory and hide the
                      * scene. Used when carrying on would risk taking the whole
-                     * tab down with it. */
-                    const giveUp = (why) => {
-                        console.warn('3D hero switched off for a while:', why);
-                        startCooldown();
+                     * tab down with it. Only a GPU failure is remembered across
+                     * reloads; slow frames are not, because something else on the
+                     * computer (a compile, a virus scan) can cause those, and that
+                     * must not hide the robot for hours. */
+                    const giveUp = (why, gpuFailed = true) => {
+                        console.warn('3D hero switched off:', why);
+                        if (gpuFailed) startCooldown();
                         try { spline.dispose(); } catch (e) { /* already gone */ }
                         if (splineBg) splineBg.hidden = true;
                     };
@@ -195,11 +198,13 @@
                      * has its own idle animation (arms and hands sway, eyes blink).
                      * An earlier version paused as soon as the HEAD had settled,
                      * which froze all of that mid-motion about 7 s after load and
-                     * looked like the page had hung. So it now renders while:
+                     * looked like the page had hung. It must not pause on scroll
+                     * either: #spline-bg is FIXED behind the whole page and the
+                     * sections are see-through, so the robot stays in view all the
+                     * way down.
                      *
-                     *   - the hero is on screen (nothing else shows the robot), and
-                     *   - the pointer was used in the last IDLE_MS, so a tab left
-                     *     open and forgotten stops costing GPU time
+                     * So it renders until nobody has moved, scrolled or typed for
+                     * IDLE_MS; a tab left open and forgotten stops costing GPU time.
                      *
                      * A hidden tab needs no handling: browsers stop its frames.
                      *
@@ -207,17 +212,15 @@
                      * throws "Unexpected end of MessagePack data" on a second
                      * call. play() resumes cleanly. */
                     const IDLE_MS = 60000;
-                    const hero = document.getElementById('hero');
-                    let heroVisible = true, active = true, running = true;
+                    let active = true, running = true;
                     let idleTimer = 0;
 
                     const sync = () => {
-                        const want = heroVisible && active;
-                        if (want === running) return;
-                        running = want;
-                        want ? spline.play() : spline.stop();
+                        if (active === running) return;
+                        running = active;
+                        active ? spline.play() : spline.stop();
                     };
-                    const onPointer = () => {
+                    const onActivity = () => {
                         active = true;
                         clearTimeout(idleTimer);
                         idleTimer = setTimeout(() => { active = false; sync(); }, IDLE_MS);
@@ -226,16 +229,19 @@
                     /* Capture phase, so play() runs BEFORE main.js forwards this same
                      * move to the canvas. A paused runtime ignores pointer events, so
                      * otherwise the move that wakes the scene is itself lost. */
-                    document.addEventListener('pointermove', onPointer, { passive: true, capture: true });
+                    document.addEventListener('pointermove', onActivity, { passive: true, capture: true });
+
+                    window.addEventListener('scroll', onActivity, { passive: true });
+                    document.addEventListener('keydown', onActivity, { passive: true });
 
                     /* Anything that can leave a paused canvas empty must wake the
                      * scene so it redraws: a window resize makes the runtime
                      * re-allocate the canvas (which clears it), and a tab that was
                      * hidden may have had its canvas memory reclaimed. */
-                    window.addEventListener('resize', onPointer, { passive: true });
-                    document.addEventListener('visibilitychange', () => { if (!document.hidden) onPointer(); });
+                    window.addEventListener('resize', onActivity, { passive: true });
+                    document.addEventListener('visibilitychange', () => { if (!document.hidden) onActivity(); });
 
-                    onPointer();   // start the idle clock
+                    onActivity();   // start the idle clock
 
                     /* Moves made while the scene was still loading reached a canvas
                      * with nothing listening. Replay the latest one, so the robot
@@ -248,13 +254,6 @@
                             pointerId: 1, pointerType: 'mouse', isPrimary: true,
                             bubbles: true, cancelable: true, view: window
                         }));
-                    }
-
-                    if (hero && 'IntersectionObserver' in window) {
-                        new IntersectionObserver((entries) => {
-                            heroVisible = entries[0].isIntersecting;
-                            sync();
-                        }, { threshold: 0 }).observe(hero);
                     }
 
                     /* Frame-rate valve. If the page is genuinely struggling - under
@@ -287,7 +286,7 @@
                             if (t - windowStart >= WINDOW_MS) {
                                 if (t - loadedAt > WARMUP_MS && samples >= 6) {
                                     strikes = (sum / samples > DIRE_AVG_MS) ? strikes + 1 : 0;
-                                    if (strikes >= STRIKES) return giveUp('sustained under ~11 fps');
+                                    if (strikes >= STRIKES) return giveUp('sustained under ~11 fps', false);
                                 }
                                 windowStart = t; samples = 0; sum = 0;
                             }
