@@ -287,7 +287,10 @@
                         settleTimer = setTimeout(settlePoll, GRACE_MS);   // debounced: waits for the cursor to stop
                         sync();
                     };
-                    document.addEventListener('pointermove', onPointer, { passive: true });
+                    /* Capture phase, so play() runs BEFORE main.js forwards this same
+                     * move to the canvas. A paused runtime ignores pointer events, so
+                     * otherwise the move that wakes the scene is itself lost. */
+                    document.addEventListener('pointermove', onPointer, { passive: true, capture: true });
 
                     /* Anything that can leave a paused canvas empty must wake the
                      * scene so it redraws: a window resize makes the runtime
